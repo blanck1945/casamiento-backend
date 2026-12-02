@@ -291,10 +291,17 @@ export class InvitationsService implements OnModuleInit {
   }
 
   private async backfillPartySize(): Promise<void> {
+    // Column add used DEFAULT 1, so +pareja rows were stuck at 1; always realign non-family.
     await this.db.execute(
       `UPDATE invitations
        SET max_guests = CASE WHEN allows_plus_one = 1 THEN 2 ELSE 1 END
-       WHERE (max_guests IS NULL OR max_guests < 1) AND IFNULL(is_family, 0) = 0`,
+       WHERE IFNULL(is_family, 0) = 0
+         AND (
+           max_guests IS NULL
+           OR max_guests < 1
+           OR (allows_plus_one = 1 AND max_guests < 2)
+           OR (allows_plus_one = 0 AND max_guests > 1)
+         )`,
     )
     await this.db.execute(
       `UPDATE invitations

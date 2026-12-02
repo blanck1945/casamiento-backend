@@ -26,6 +26,15 @@ class CreateInvitationDto {
   @ApiPropertyOptional({ example: false, description: 'Whether the guest may bring a plus-one' })
   allowsPlusOne?: boolean
 
+  @ApiPropertyOptional({ example: false, description: 'Family invite (e.g. Familia Pérez)' })
+  isFamily?: boolean
+
+  @ApiPropertyOptional({
+    example: 4,
+    description: 'Party size. Required 2–20 when isFamily; otherwise 1 or 2 (or derived from allowsPlusOne)',
+  })
+  maxGuests?: number | null
+
   @ApiPropertyOptional({
     example: 'vanesa',
     enum: ['vanesa', 'augusto', 'patricia'],
@@ -46,6 +55,12 @@ class UpdateInvitationDto {
 
   @ApiProperty({ example: false, description: 'Whether the guest may bring a plus-one' })
   allowsPlusOne!: boolean
+
+  @ApiPropertyOptional({ example: false, description: 'Family invite' })
+  isFamily?: boolean
+
+  @ApiPropertyOptional({ example: 4, description: 'Party size for family (2–20) or person (1–2)' })
+  maxGuests?: number | null
 
   @ApiPropertyOptional({
     example: 'vanesa',
@@ -117,7 +132,15 @@ export class InvitationsController {
   @Post()
   @ApiOperation({ summary: 'Create invitation with unique token' })
   create(@Body() body: CreateInvitationDto) {
-    return this.invitations.create(body.name, !!body.allowsPlusOne, body.guestSide, body.email, body.phone)
+    return this.invitations.create({
+      name: body.name,
+      allowsPlusOne: !!body.allowsPlusOne,
+      isFamily: !!body.isFamily,
+      maxGuests: body.maxGuests,
+      guestSide: body.guestSide,
+      email: body.email,
+      phone: body.phone,
+    })
   }
 
   @Post('bulk/preview')
@@ -261,6 +284,8 @@ export class InvitationsController {
       body.guestSide,
       body.email,
       body.phone,
+      body.isFamily,
+      body.maxGuests,
     )
   }
 

@@ -16,6 +16,10 @@ export type Invitation = {
   status: InvitationStatus
   guestSide: GuestSide | null
   allowsPlusOne: boolean
+  /** Family invite (e.g. "Familia Pérez") with a fixed party size. */
+  isFamily: boolean
+  /** Max people covered by this invite link (1, 2 for +1, or N for family). */
+  maxGuests: number
   plusOneName: string | null
   hasDietaryRestrictions: boolean | null
   dietaryRestrictions: string | null
@@ -26,6 +30,16 @@ export type Invitation = {
   createdAt: string
   updatedAt: string
   deletedAt: string | null
+}
+
+export type CreateInvitationInput = {
+  name: string
+  allowsPlusOne?: boolean
+  isFamily?: boolean
+  maxGuests?: number | null
+  guestSide?: GuestSide | null
+  email?: string | null
+  phone?: string | null
 }
 
 export type RsvpInput = {
@@ -77,6 +91,8 @@ type Row = {
   status: string
   guest_side: string | null
   allows_plus_one: number
+  is_family: number | null
+  max_guests: number | null
   plus_one_name: string | null
   has_dietary_restrictions: number | null
   dietary_restrictions: string | null
@@ -87,6 +103,31 @@ type Row = {
   created_at: string
   updated_at: string
   deleted_at: string | null
+}
+
+const MAX_FAMILY_GUESTS = 20
+
+function resolvePartySize(input: {
+  isFamily: boolean
+  allowsPlusOne: boolean
+  maxGuests?: number | null
+}): { isFamily: boolean; allowsPlusOne: boolean; maxGuests: number } {
+  if (input.isFamily) {
+    const n = Number(input.maxGuests)
+    if (!Number.isInteger(n) || n < 2 || n > MAX_FAMILY_GUESTS) {
+      throw new BadRequestException(`maxGuests must be an integer between 2 and ${MAX_FAMILY_GUESTS} for family invites`)
+    }
+    return { isFamily: true, allowsPlusOne: false, maxGuests: n }
+  }
+  if (input.maxGuests != null && input.maxGuests !== undefined) {
+    const n = Number(input.maxGuests)
+    if (!Number.isInteger(n) || n < 1 || n > 2) {
+      throw new BadRequestException('maxGuests for non-family invites must be 1 or 2')
+    }
+    return { isFamily: false, allowsPlusOne: n === 2, maxGuests: n }
+  }
+  const allowsPlusOne = !!input.allowsPlusOne
+  return { isFamily: false, allowsPlusOne, maxGuests: allowsPlusOne ? 2 : 1 }
 }
 
 function parseGuestSide(value: string | null | undefined): GuestSide | null {
@@ -117,6 +158,17 @@ function normalizePhone(value: string | null | undefined): string | null {
 }
 
 function toInvitation(row: Row): Invitation {
+  const allowsPlusOne = Number(row.allows_plus_one) === 1
+  const isFamily = Number(row.is_family) === 1
+  const rawMax = row.max_guests == null ? null : Number(row.max_guests)
+  const maxGuests =
+    rawMax != null && Number.isFinite(rawMax) && rawMax >= 1
+      ? Math.trunc(rawMax)
+      : isFamily
+        ? 2
+        : allowsPlusOne
+          ? 2
+          : 1
   return {
     id: Number(row.id),
     name: String(row.name),
@@ -124,7 +176,9 @@ function toInvitation(row: Row): Invitation {
     slug: String(row.slug ?? nameToInvitationSlug(String(row.name))),
     status: row.status as InvitationStatus,
     guestSide: parseGuestSide(row.guest_side),
-    allowsPlusOne: Number(row.allows_plus_one) === 1,
+    allowsPlusOne: isFamily ? false : allowsPlusOne,
+    isFamily,
+    maxGuests,
     plusOneName: row.plus_one_name ? String(row.plus_one_name) : null,
     hasDietaryRestrictions:
       row.has_dietary_restrictions == null ? null : Number(row.has_dietary_restrictions) === 1,
@@ -139,7 +193,7 @@ function toInvitation(row: Row): Invitation {
   }
 }
 
-const SELECT_COLUMNS = `id, name, token, slug, status, guest_side, allows_plus_one, plus_one_name,
+const SELECT_COLUMNS = `id, name, token, slug, status, guest_side, allows_plus_one, is_family, max_guests, plus_one_name,
        has_dietary_restrictions, dietary_restrictions, email, phone, email_sent_at,
        responded_at, created_at, updated_at, deleted_at`
 
@@ -227,10 +281,26 @@ export class InvitationsService implements OnModuleInit {
     await this.db.ensureColumn('invitations', 'phone', 'TEXT')
     await this.db.ensureColumn('invitations', 'email_sent_at', 'TEXT')
     await this.db.ensureColumn('invitations', 'slug', 'TEXT')
+    await this.db.ensureColumn('invitations', 'is_family', 'INTEGER NOT NULL DEFAULT 0')
+    await this.db.ensureColumn('invitations', 'max_guests', 'INTEGER NOT NULL DEFAULT 1')
     await this.db.execute(
       `CREATE UNIQUE INDEX IF NOT EXISTS invitations_slug_unique ON invitations(slug) WHERE slug IS NOT NULL AND deleted_at IS NULL`,
     )
+    await this.backfillPartySize()
     await this.backfillSlugs()
+  }
+
+  private async backfillPartySize(): Promise<void> {
+    await this.db.execute(
+      `UPDATE invitations
+       SET max_guests = CASE WHEN allows_plus_one = 1 THEN 2 ELSE 1 END
+       WHERE (max_guests IS NULL OR max_guests < 1) AND IFNULL(is_family, 0) = 0`,
+    )
+    await this.db.execute(
+      `UPDATE invitations
+       SET max_guests = 2
+       WHERE IFNULL(is_family, 0) = 1 AND (max_guests IS NULL OR max_guests < 2)`,
+    )
   }
 
   private async slugInUse(slug: string, excludeId?: number): Promise<boolean> {
@@ -276,28 +346,49 @@ export class InvitationsService implements OnModuleInit {
   }
 
   async create(
-    name: string,
-    allowsPlusOne: boolean,
+    nameOrInput: string | CreateInvitationInput,
+    allowsPlusOne?: boolean,
     guestSide?: GuestSide | null,
     email?: string | null,
     phone?: string | null,
   ): Promise<Invitation> {
-    const value = name.trim()
+    const input: CreateInvitationInput =
+      typeof nameOrInput === 'string'
+        ? { name: nameOrInput, allowsPlusOne: !!allowsPlusOne, guestSide, email, phone }
+        : nameOrInput
+    const value = (input.name ?? '').trim()
     if (!value) throw new BadRequestException('name is required')
-    const side = guestSide == null ? null : parseGuestSide(guestSide)
-    if (guestSide != null && side == null) {
+    const side = input.guestSide == null ? null : parseGuestSide(input.guestSide)
+    if (input.guestSide != null && side == null) {
       throw new BadRequestException('guestSide must be vanesa, augusto or patricia')
     }
-    const emailValue = email == null || email === '' ? null : normalizeEmail(email)
-    const phoneValue = phone == null || phone === '' ? null : normalizePhone(phone)
+    const party = resolvePartySize({
+      isFamily: !!input.isFamily,
+      allowsPlusOne: !!input.allowsPlusOne,
+      maxGuests: input.maxGuests,
+    })
+    const emailValue = input.email == null || input.email === '' ? null : normalizeEmail(input.email)
+    const phoneValue = input.phone == null || input.phone === '' ? null : normalizePhone(input.phone)
     const token = randomBytes(16).toString('hex')
     const slug = await this.allocateSlug(value)
     const now = nowArgentinaDateTime()
     const rs = await this.db.execute(
-      `INSERT INTO invitations (name, token, slug, status, guest_side, allows_plus_one, email, phone, created_at, updated_at)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+      `INSERT INTO invitations (name, token, slug, status, guest_side, allows_plus_one, is_family, max_guests, email, phone, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING ${SELECT_COLUMNS}`,
-      [value, token, slug, side, allowsPlusOne ? 1 : 0, emailValue, phoneValue, now, now],
+      [
+        value,
+        token,
+        slug,
+        side,
+        party.allowsPlusOne ? 1 : 0,
+        party.isFamily ? 1 : 0,
+        party.maxGuests,
+        emailValue,
+        phoneValue,
+        now,
+        now,
+      ],
     )
     return toInvitation(rs.rows[0] as unknown as Row)
   }
@@ -440,6 +531,8 @@ export class InvitationsService implements OnModuleInit {
     guestSide?: GuestSide | null,
     email?: string | null | undefined,
     phone?: string | null | undefined,
+    isFamily?: boolean,
+    maxGuests?: number | null,
   ): Promise<Invitation> {
     const current = await this.getById(id)
     const value = name.trim()
@@ -448,7 +541,20 @@ export class InvitationsService implements OnModuleInit {
     if (guestSide != null && side == null) {
       throw new BadRequestException('guestSide must be vanesa, augusto or patricia')
     }
-    const plusOneName = allowsPlusOne ? current.plusOneName : null
+    const family = isFamily ?? current.isFamily
+    const party = resolvePartySize({
+      isFamily: family,
+      allowsPlusOne,
+      maxGuests:
+        maxGuests !== undefined
+          ? maxGuests
+          : family
+            ? current.maxGuests
+            : allowsPlusOne
+              ? 2
+              : 1,
+    })
+    const plusOneName = party.allowsPlusOne ? current.plusOneName : null
     const emailValue =
       email === undefined ? current.email : email == null || email === '' ? null : normalizeEmail(email)
     const phoneValue =
@@ -462,13 +568,27 @@ export class InvitationsService implements OnModuleInit {
            slug = ?,
            guest_side = ?,
            allows_plus_one = ?,
+           is_family = ?,
+           max_guests = ?,
            plus_one_name = ?,
            email = ?,
            phone = ?,
            updated_at = ?
        WHERE id = ? AND deleted_at IS NULL
        RETURNING ${SELECT_COLUMNS}`,
-      [value, slug, side, allowsPlusOne ? 1 : 0, plusOneName, emailValue, phoneValue, now, id],
+      [
+        value,
+        slug,
+        side,
+        party.allowsPlusOne ? 1 : 0,
+        party.isFamily ? 1 : 0,
+        party.maxGuests,
+        plusOneName,
+        emailValue,
+        phoneValue,
+        now,
+        id,
+      ],
     )
     return toInvitation(rs.rows[0] as unknown as Row)
   }
@@ -550,7 +670,7 @@ export class InvitationsService implements OnModuleInit {
     }
 
     let plusOneName: string | null = null
-    if (status === 'yes' && current.allowsPlusOne) {
+    if (status === 'yes' && current.allowsPlusOne && !current.isFamily) {
       const n = (input.plusOneName || '').trim()
       plusOneName = n || null
     }
